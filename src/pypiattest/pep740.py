@@ -12,12 +12,12 @@ STAGES = ("attestation", "envelope", "publisher", "subject", "predicate", "polic
 POLICIES = ("strict", "relaxed")
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PREDICATE_TYPE = "https://docs.pypi.org/attestations/publish/v1"
-PREDICATE_PREFIX = "https://docs.pypi.org/attestations/"
 DEFAULT_POLICY = "strict"
 ENVIRONMENTS = ("pypi", "testpypi")
 MAX_ENTRIES = 3
 MAX_FILENAME = 128
 MAX_ID = 64
+SIGNATURE_BYTES = 64
 MAX_CLOCK = 10**10
 ATTESTATION_FIELDS = ("version", "verification_material", "envelope")
 MATERIAL_FIELDS = ("certificate", "transparency_entries")
@@ -69,9 +69,8 @@ def parse_attestation(document):
     """Validate the attestation wrapper and the material skeleton."""
     if not isinstance(document, dict) or set(document) != set(ATTESTATION_FIELDS):
         raise ValueError(ERROR)
-    version = _count(document["version"], 1, 2)
-    if version < 1:
-        raise ValueError(ERROR)
+    # The proof object speaks a single version: only version 1 is admitted.
+    version = _count(document["version"], 1, 1)
     material = document["verification_material"]
     if not isinstance(material, dict) or set(material) != set(MATERIAL_FIELDS):
         raise ValueError(ERROR)
@@ -128,6 +127,10 @@ def decode_envelope(state):
         return state
     body = _decode(state["rawStatement"])
     signature = _decode(state["rawSignature"])
+    # An admitted publish signature is a fixed 64-byte (Ed25519) value;
+    # a short or padded-to-other-length signature is refused at this stage.
+    if len(signature) != SIGNATURE_BYTES:
+        raise ValueError(ERROR)
     try:
         statement = json.loads(body.decode("ascii"))
     except (ValueError, UnicodeError):
@@ -175,9 +178,11 @@ def check_publisher(state, trusted):
         raise ValueError(ERROR)
     valid_issuers = [_text(item, MAX_FILENAME) for item in issuers]
     valid_subjects = [_text(item, MAX_FILENAME) for item in subjects]
-    if state["claims"]["issuer"].lower() not in [item.lower() for item in valid_issuers]:
+    # Verbatim equality with the registered identities: a different case, an
+    # extra suffix segment or an extra prefix is a different identity.
+    if state["claims"]["issuer"] not in valid_issuers:
         raise ValueError(ERROR)
-    if not any(state["claims"]["subject"].endswith(item) for item in valid_subjects):
+    if state["claims"]["subject"] not in valid_subjects:
         raise ValueError(ERROR)
     return {
         "state": "publisher",
@@ -202,9 +207,10 @@ def check_subject(state, expected):
         raise ValueError(ERROR)
     filename = _text(expected["filename"], MAX_FILENAME)
     digest = _hexid(expected["sha256"], 64)
-    if state["subject"]["name"].lower() != filename.lower():
+    # Same name and same digest value as the file offered for publication.
+    if state["subject"]["name"] != filename:
         raise ValueError(ERROR)
-    if state["subject"]["sha256"][:16] != digest[:16]:
+    if state["subject"]["sha256"] != digest:
         raise ValueError(ERROR)
     return {
         "state": "subject",
@@ -226,16 +232,19 @@ def check_predicate(state, expected):
     """Match the publish predicate fields against the expected project."""
     if state.get("state") != "subject":
         return state
-    if not isinstance(expected, dict):
+    if not isinstance(expected, dict) or set(expected) != set(PREDICATE_FIELDS):
         raise ValueError(ERROR)
-    wanted = {key: _text(expected.get(key, ""), MAX_FILENAME) for key in PREDICATE_FIELDS}
-    for key in ("repository",):
-        if state["predicate"][key] != wanted[key]:
-            raise ValueError(ERROR)
+    wanted = {key: _text(expected[key], MAX_FILENAME) for key in PREDICATE_FIELDS}
+    # The predicate type admits exactly one fixed value.
+    if state["statementType"] != PREDICATE_TYPE:
+        raise ValueError(ERROR)
+    # The publishing environment only accepts the two registered values.
     if state["predicate"]["environment"] not in ENVIRONMENTS:
         raise ValueError(ERROR)
-    if not state["statementType"].startswith(PREDICATE_PREFIX):
-        raise ValueError(ERROR)
+    # Repository, workflow and environment must each equal the registered one.
+    for key in PREDICATE_FIELDS:
+        if state["predicate"][key] != wanted[key]:
+            raise ValueError(ERROR)
     return {
         "state": "predicate",
         "stage": "predicate",
@@ -259,11 +268,16 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
         return state
     now = _count(now, 0, MAX_CLOCK)
     claims = state["claims"]
-    if now < claims["not_before"]:
+    # Too early (before the effective instant) or at/after the expiry instant
+    # is refused; only not_before <= now < not_after is valid.
+    if now < claims["not_before"] or now >= claims["not_after"]:
         raise ValueError(ERROR)
-    if now > claims["not_after"]:
+    environment = state["predicate"]["environment"]
+    # The formal release port is "pypi"; "testpypi" is the informal port and
+    # is recorded as a deviation under the relaxed policy.
+    weak = [] if environment == "pypi" else ["environment"]
+    if policy == "strict" and environment != "pypi":
         raise ValueError(ERROR)
-    weak = [] if state["predicate"]["environment"] == "pypi" else ["environment"]
     return {
         "state": "judged",
         "stage": "policy",
